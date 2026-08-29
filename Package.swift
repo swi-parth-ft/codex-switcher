@@ -18,5 +18,10 @@ let package = Package(
             name: "CodexSwitcherMenuBar",
             path: "Sources/CodexSwitcherMenuBar"
         ),
+        .testTarget(
+            name: "CodexSwitcherMenuBarTests",
+            dependencies: ["CodexSwitcherMenuBar"],
+            path: "Tests/CodexSwitcherMenuBarTests"
+        ),
     ]
 )

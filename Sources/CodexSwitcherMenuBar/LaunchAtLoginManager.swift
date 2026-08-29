@@ -1,11 +1,23 @@
 import Foundation
 
+enum LaunchAtLoginManagerError: LocalizedError {
+    case notRunningFromAppBundle(URL)
+
+    var errorDescription: String? {
+        switch self {
+        case let .notRunningFromAppBundle(url):
+            return "Launch at login can only be enabled from the built Codex Switcher app (current path: \(url.path))."
+        }
+    }
+}
+
 final class LaunchAtLoginManager {
     private let label = "com.codex.switcher.menubar"
     private let logDirName = "CodexSwitcherMenuBar"
-    private let installRootURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Applications", isDirectory: true)
-        .appendingPathComponent("Codex Switcher.app", isDirectory: true)
+
+    private var serviceTarget: String {
+        "gui/\(getuid())/\(label)"
+    }
 
     var plistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -14,54 +26,68 @@ final class LaunchAtLoginManager {
     }
 
     var appURL: URL {
-        installRootURL
+        Bundle.main.bundleURL.standardizedFileURL
     }
 
     var isInstalled: Bool {
-        FileManager.default.fileExists(atPath: plistURL.path)
+        (try? Shell.run("/bin/launchctl", ["print", serviceTarget])) != nil
     }
 
     func install() throws {
+        let currentAppURL = appURL
+        guard currentAppURL.pathExtension == "app",
+              FileManager.default.fileExists(atPath: currentAppURL.path)
+        else {
+            throw LaunchAtLoginManagerError.notRunningFromAppBundle(currentAppURL)
+        }
+
         let logsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs", isDirectory: true)
             .appendingPathComponent(logDirName, isDirectory: true)
-        try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
 
-        let plist = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-          <key>Label</key>
-          <string>\(label)</string>
-          <key>LimitLoadToSessionType</key>
-          <array>
-            <string>Aqua</string>
-          </array>
-          <key>ProgramArguments</key>
-          <array>
-            <string>/usr/bin/open</string>
-            <string>\(appURL.path)</string>
-          </array>
-          <key>RunAtLoad</key>
-          <true/>
-          <key>StandardOutPath</key>
-          <string>\(logsDir.appendingPathComponent("launchagent.log").path)</string>
-          <key>StandardErrorPath</key>
-          <string>\(logsDir.appendingPathComponent("launchagent.error.log").path)</string>
-        </dict>
-        </plist>
-        """
+        try FileManager.default.createDirectory(
+            at: plistURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try FileManager.default.createDirectory(
+            at: logsDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
 
-        try plist.write(to: plistURL, atomically: true, encoding: .utf8)
-        _ = Shell.runBestEffort("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
-        _ = Shell.runBestEffort("/bin/launchctl", ["bootstrap", "gui/\(getuid())", plistURL.path])
-        _ = Shell.runBestEffort("/bin/launchctl", ["enable", "gui/\(getuid())/\(label)"])
+        let plist: [String: Any] = [
+            "Label": label,
+            "LimitLoadToSessionType": ["Aqua"],
+            "ProgramArguments": ["/usr/bin/open", currentAppURL.path],
+            "RunAtLoad": true,
+            "StandardOutPath": logsDir.appendingPathComponent("launchagent.log").path,
+            "StandardErrorPath": logsDir.appendingPathComponent("launchagent.error.log").path,
+        ]
+        let data = try PropertyListSerialization.data(
+            fromPropertyList: plist,
+            format: .xml,
+            options: 0
+        )
+        try data.write(to: plistURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: plistURL.path)
+
+        do {
+            try Shell.run("/bin/launchctl", ["bootstrap", "gui/\(getuid())", plistURL.path])
+            try Shell.run("/bin/launchctl", ["enable", serviceTarget])
+        } catch {
+            _ = Shell.runBestEffort("/bin/launchctl", ["bootout", serviceTarget])
+            try? FileManager.default.removeItem(at: plistURL)
+            throw error
+        }
     }
 
-    func uninstall() {
-        _ = Shell.runBestEffort("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
-        try? FileManager.default.removeItem(at: plistURL)
+    func uninstall() throws {
+        if isInstalled {
+            try Shell.run("/bin/launchctl", ["bootout", serviceTarget])
+        }
+        if FileManager.default.fileExists(atPath: plistURL.path) {
+            try FileManager.default.removeItem(at: plistURL)
+        }
     }
 }
