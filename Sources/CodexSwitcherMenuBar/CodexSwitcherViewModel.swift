@@ -34,7 +34,12 @@ final class CodexSwitcherViewModel: ObservableObject {
     }
 
     private func reloadProfileList() {
-        profiles = (try? profileManager.profiles()) ?? []
+        do {
+            profiles = try profileManager.profiles()
+        } catch {
+            profiles = []
+            lastError = error.localizedDescription
+        }
         launchAtLoginEnabled = launchAtLoginManager.isInstalled
     }
 
@@ -62,17 +67,22 @@ final class CodexSwitcherViewModel: ObservableObject {
         }
     }
 
-    func createProfile(named rawName: String) {
+    @discardableResult
+    func createProfile(named rawName: String) -> Bool {
         let name = rawName
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
 
-        guard !name.isEmpty else {
-            lastError = "Profile name cannot be empty."
-            return
+        do {
+            try profileManager.validateProfileName(name)
+            try profileManager.createProfile(named: name)
+        } catch {
+            lastError = error.localizedDescription
+            return false
         }
 
         switchToProfile(name)
+        return true
     }
 
     func relaunchCurrent() {
@@ -83,7 +93,7 @@ final class CodexSwitcherViewModel: ObservableObject {
     func toggleLaunchAtLogin() {
         do {
             if launchAtLoginManager.isInstalled {
-                launchAtLoginManager.uninstall()
+                try launchAtLoginManager.uninstall()
             } else {
                 try launchAtLoginManager.install()
             }
@@ -95,4 +105,5 @@ final class CodexSwitcherViewModel: ObservableObject {
             await refresh()
         }
     }
+
 }

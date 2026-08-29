@@ -11,6 +11,6 @@ struct CodexSwitcherApp: App {
                     await model.refresh()
                 }
         }
-        .menuBarExtraStyle(.menu)
+        .menuBarExtraStyle(.window)
     }
 }

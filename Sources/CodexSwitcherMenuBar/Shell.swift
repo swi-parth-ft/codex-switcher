@@ -18,23 +18,26 @@ enum Shell {
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
 
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
+        // A single merged pipe preserves useful diagnostics and, importantly, is
+        // drained while the child is running so a full pipe cannot deadlock it.
+        let outputPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = outputPipe
 
         try process.run()
+        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
 
-        let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let combined = [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n")
-
+        let output = String(data: outputData, encoding: .utf8) ?? ""
         guard process.terminationStatus == 0 else {
-            throw ShellError.commandFailed(([launchPath] + arguments).joined(separator: " "), process.terminationStatus, combined)
+            throw ShellError.commandFailed(
+                ([launchPath] + arguments).joined(separator: " "),
+                process.terminationStatus,
+                output
+            )
         }
 
-        return combined
+        return output
     }
 
     static func runBestEffort(_ launchPath: String, _ arguments: [String] = []) -> String {
