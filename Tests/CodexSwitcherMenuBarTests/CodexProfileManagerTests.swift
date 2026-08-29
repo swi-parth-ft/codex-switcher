@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import CodexSwitcherMenuBar
@@ -221,6 +222,122 @@ struct CodexProfileManagerTests {
         #expect(try fileManager.contentsOfDirectory(atPath: outside.path).isEmpty)
     }
 
+    @Test("The global lifecycle lock cannot be a symbolic link")
+    func rejectsSymlinkedGlobalLifecycleLock() throws {
+        let fileManager = FileManager()
+        let sandbox = try makeSandbox(using: fileManager)
+        defer { try? fileManager.removeItem(at: sandbox) }
+
+        let profilesRoot = sandbox.appendingPathComponent("profiles", isDirectory: true)
+        let outside = sandbox.appendingPathComponent("outside-lock")
+        let lockURL = profilesRoot.appendingPathComponent(".lifecycle.lock")
+        try fileManager.createDirectory(at: profilesRoot, withIntermediateDirectories: false)
+        try Data("outside-sentinel".utf8).write(to: outside)
+        try fileManager.createSymbolicLink(at: lockURL, withDestinationURL: outside)
+
+        let manager = makeManager(
+            fileManager: fileManager,
+            sandbox: sandbox,
+            profilesRoot: profilesRoot
+        )
+        var rejectedPath: String?
+        do {
+            try manager.launchProfileAlongside(named: "work")
+            Issue.record("Expected a symbolic global lifecycle lock to be rejected")
+        } catch let error as CodexProfileManagerError {
+            if case let .unsafeSymbolicLink(path) = error {
+                rejectedPath = path
+            } else {
+                Issue.record("Expected unsafeSymbolicLink, but got: \(error)")
+            }
+        } catch {
+            Issue.record("Expected CodexProfileManagerError, but got: \(error)")
+        }
+
+        #expect(rejectedPath == lockURL.path)
+        #expect(try Data(contentsOf: outside) == Data("outside-sentinel".utf8))
+        #expect(!fileManager.fileExists(
+            atPath: profilesRoot.appendingPathComponent("work", isDirectory: true).path
+        ))
+    }
+
+    @Test("A profile launch lock cannot be a symbolic link")
+    func rejectsSymlinkedProfileLaunchLock() throws {
+        let fileManager = FileManager()
+        let sandbox = try makeSandbox(using: fileManager)
+        defer { try? fileManager.removeItem(at: sandbox) }
+
+        let profilesRoot = sandbox.appendingPathComponent("profiles", isDirectory: true)
+        let outside = sandbox.appendingPathComponent("outside-lock")
+        let lockURL = profilesRoot.appendingPathComponent(".work.launch.lock")
+        try fileManager.createDirectory(at: profilesRoot, withIntermediateDirectories: false)
+        try Data("outside-sentinel".utf8).write(to: outside)
+        try fileManager.createSymbolicLink(at: lockURL, withDestinationURL: outside)
+
+        let manager = makeManager(
+            fileManager: fileManager,
+            sandbox: sandbox,
+            profilesRoot: profilesRoot
+        )
+        var rejectedPath: String?
+        do {
+            try manager.launchProfileAlongside(named: "work")
+            Issue.record("Expected a symbolic profile launch lock to be rejected")
+        } catch let error as CodexProfileManagerError {
+            if case let .unsafeSymbolicLink(path) = error {
+                rejectedPath = path
+            } else {
+                Issue.record("Expected unsafeSymbolicLink, but got: \(error)")
+            }
+        } catch {
+            Issue.record("Expected CodexProfileManagerError, but got: \(error)")
+        }
+
+        #expect(rejectedPath == lockURL.path)
+        #expect(try Data(contentsOf: outside) == Data("outside-sentinel".utf8))
+        #expect(!fileManager.fileExists(
+            atPath: profilesRoot.appendingPathComponent("work", isDirectory: true).path
+        ))
+    }
+
+    @Test("An externally held lifecycle lock prevents launching a profile")
+    func heldGlobalLifecycleLockFailsClosedBeforeLaunch() throws {
+        let fileManager = FileManager()
+        let sandbox = try makeSandbox(using: fileManager)
+        defer { try? fileManager.removeItem(at: sandbox) }
+
+        let profilesRoot = sandbox.appendingPathComponent("profiles", isDirectory: true)
+        let lockURL = profilesRoot.appendingPathComponent(".lifecycle.lock")
+        let profileLockURL = profilesRoot.appendingPathComponent(".work.launch.lock")
+        let profileRoot = profilesRoot.appendingPathComponent("work", isDirectory: true)
+        try fileManager.createDirectory(at: profilesRoot, withIntermediateDirectories: false)
+
+        let externalDescriptor = try acquireTestLock(at: lockURL)
+        defer {
+            _ = flock(externalDescriptor, LOCK_UN)
+            _ = Darwin.close(externalDescriptor)
+        }
+
+        let manager = makeManager(
+            fileManager: fileManager,
+            sandbox: sandbox,
+            profilesRoot: profilesRoot
+        )
+        var wasBusy = false
+        do {
+            try manager.launchProfileAlongside(named: "work")
+            Issue.record("Expected the externally held lifecycle lock to block the launch")
+        } catch CodexProfileManagerError.lifecycleOperationBusy {
+            wasBusy = true
+        } catch {
+            Issue.record("Expected lifecycleOperationBusy, but got: \(error)")
+        }
+
+        #expect(wasBusy)
+        #expect(!fileManager.fileExists(atPath: profileLockURL.path))
+        #expect(!fileManager.fileExists(atPath: profileRoot.path))
+    }
+
     @Test("Profile data directories cannot be symbolic links", arguments: ["home", "electron-user-data"])
     func rejectsSymlinkedProfileDataDirectory(component: String) throws {
         let fileManager = FileManager()
@@ -377,6 +494,183 @@ struct CodexProfileManagerTests {
         #expect(CodexProfileManager.parseProcessArgumentsBuffer([]) == nil)
     }
 
+    @Test("Electron user-data environment selection rejects empty and duplicate values")
+    func parsesElectronUserDataEnvironmentSelection() {
+        let path = "/Users/Example User/.codex-profiles/work/electron-user-data"
+
+        #expect(CodexProfileManager.electronUserDataSelection(in: []) == .absent)
+        #expect(
+            CodexProfileManager.electronUserDataSelection(
+                in: ["CODEX_ELECTRON_USER_DATA_PATH=\(path)"]
+            ) == .path(path)
+        )
+        #expect(
+            CodexProfileManager.electronUserDataSelection(
+                in: ["CODEX_ELECTRON_USER_DATA_PATH="]
+            ) == .invalid
+        )
+        #expect(
+            CodexProfileManager.electronUserDataSelection(
+                in: ["CODEX_ELECTRON_USER_DATA_PATH"]
+            ) == .invalid
+        )
+        #expect(
+            CodexProfileManager.electronUserDataSelection(
+                in: [
+                    "CODEX_ELECTRON_USER_DATA_PATH=\(path)",
+                    "CODEX_ELECTRON_USER_DATA_PATH=\(path)",
+                ]
+            ) == .invalid
+        )
+    }
+
+    @Test("Process configurations identify default and named profiles")
+    func identifiesDefaultAndNamedProfiles() {
+        let fixture = makeIdentityFixture()
+
+        let implicitDefault = CodexProfileManager.ProcessSnapshot(
+            arguments: ["/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"],
+            environment: []
+        )
+        #expect(
+            fixture.manager.profileIdentity(
+                in: implicitDefault,
+                profiles: fixture.profiles,
+                requiresElectronUserDataPath: true
+            ) == .defaultProfile
+        )
+
+        let explicitDefault = CodexProfileManager.ProcessSnapshot(
+            arguments: [
+                "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+                "--user-data-dir=\(fixture.defaultUserDataURL.path)",
+            ],
+            environment: [
+                "CODEX_HOME=\(fixture.defaultHomeURL.path)",
+                "CODEX_ELECTRON_USER_DATA_PATH=\(fixture.defaultUserDataURL.path)",
+            ]
+        )
+        #expect(
+            fixture.manager.profileIdentity(
+                in: explicitDefault,
+                profiles: fixture.profiles,
+                requiresElectronUserDataPath: true
+            ) == .defaultProfile
+        )
+
+        let named = processSnapshot(for: fixture.work, includesElectronUserDataPath: true)
+        #expect(
+            fixture.manager.profileIdentity(
+                in: named,
+                profiles: fixture.profiles,
+                requiresElectronUserDataPath: true
+            ) == .named("work")
+        )
+    }
+
+    @Test("Strict profile identification requires the Electron user-data environment")
+    func strictProfileIdentificationRejectsMissingElectronUserDataPath() {
+        let fixture = makeIdentityFixture()
+        let legacySnapshot = processSnapshot(
+            for: fixture.work,
+            includesElectronUserDataPath: false
+        )
+
+        #expect(
+            fixture.manager.profileIdentity(
+                in: legacySnapshot,
+                profiles: fixture.profiles,
+                requiresElectronUserDataPath: true
+            ) == nil
+        )
+        #expect(
+            fixture.manager.profileIdentity(
+                in: legacySnapshot,
+                profiles: fixture.profiles,
+                requiresElectronUserDataPath: false
+            ) == .named("work")
+        )
+    }
+
+    @Test("Profile identification rejects crossed home and user-data directories")
+    func rejectsCrossedProfileDirectories() {
+        let fixture = makeIdentityFixture()
+        let crossed = CodexProfileManager.ProcessSnapshot(
+            arguments: [
+                "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+                "--user-data-dir=\(fixture.personal.userDataURL.path)",
+            ],
+            environment: [
+                "CODEX_HOME=\(fixture.work.homeURL.path)",
+                "CODEX_ELECTRON_USER_DATA_PATH=\(fixture.personal.userDataURL.path)",
+            ]
+        )
+
+        #expect(
+            fixture.manager.profileIdentity(
+                in: crossed,
+                profiles: fixture.profiles,
+                requiresElectronUserDataPath: true
+            ) == nil
+        )
+    }
+
+    @Test("Profile identification rejects duplicate arguments and environment entries")
+    func rejectsDuplicateProfileConfigurationEntries() {
+        let fixture = makeIdentityFixture()
+        let executable = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
+        let userDataArgument = "--user-data-dir=\(fixture.work.userDataURL.path)"
+        let codexHome = "CODEX_HOME=\(fixture.work.homeURL.path)"
+        let electronUserData = "CODEX_ELECTRON_USER_DATA_PATH=\(fixture.work.userDataURL.path)"
+
+        let duplicateArgument = CodexProfileManager.ProcessSnapshot(
+            arguments: [executable, userDataArgument, userDataArgument],
+            environment: [codexHome, electronUserData]
+        )
+        let duplicateHome = CodexProfileManager.ProcessSnapshot(
+            arguments: [executable, userDataArgument],
+            environment: [codexHome, codexHome, electronUserData]
+        )
+        let duplicateElectronUserData = CodexProfileManager.ProcessSnapshot(
+            arguments: [executable, userDataArgument],
+            environment: [codexHome, electronUserData, electronUserData]
+        )
+
+        for snapshot in [duplicateArgument, duplicateHome, duplicateElectronUserData] {
+            #expect(
+                fixture.manager.profileIdentity(
+                    in: snapshot,
+                    profiles: fixture.profiles,
+                    requiresElectronUserDataPath: true
+                ) == nil
+            )
+        }
+    }
+
+    @Test("Profile identification preserves paths containing spaces")
+    func identifiesProfilePathsContainingSpaces() {
+        let fixture = makeIdentityFixture(pathPrefix: "/Users/Example User/Codex Profiles")
+        let snapshot = CodexProfileManager.ProcessSnapshot(
+            arguments: [
+                "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+                "--user-data-dir",
+                fixture.work.userDataURL.path,
+            ],
+            environment: [
+                "CODEX_HOME=\(fixture.work.homeURL.path)",
+                "CODEX_ELECTRON_USER_DATA_PATH=\(fixture.work.userDataURL.path)",
+            ]
+        )
+
+        #expect(
+            fixture.manager.profileIdentity(
+                in: snapshot,
+                profiles: fixture.profiles,
+                requiresElectronUserDataPath: true
+            ) == .named("work")
+        )
+    }
+
     private func makeManager(
         fileManager: FileManager,
         sandbox: URL,
@@ -391,11 +685,87 @@ struct CodexProfileManagerTests {
         )
     }
 
+    private func makeIdentityFixture(
+        pathPrefix: String = "/Users/tester/Codex Profiles"
+    ) -> (
+        manager: CodexProfileManager,
+        work: CodexProfile,
+        personal: CodexProfile,
+        profiles: [CodexProfile],
+        defaultHomeURL: URL,
+        defaultUserDataURL: URL
+    ) {
+        let fileManager = FileManager()
+        let root = URL(fileURLWithPath: pathPrefix, isDirectory: true)
+        let profilesRoot = root.appendingPathComponent("profiles", isDirectory: true)
+        let defaultHomeURL = root.appendingPathComponent("default-home", isDirectory: true)
+        let defaultUserDataURL = root.appendingPathComponent("default-user-data", isDirectory: true)
+        let work = CodexProfile(
+            name: "work",
+            rootURL: profilesRoot.appendingPathComponent("work", isDirectory: true)
+        )
+        let personal = CodexProfile(
+            name: "personal",
+            rootURL: profilesRoot.appendingPathComponent("personal", isDirectory: true)
+        )
+        let manager = CodexProfileManager(
+            fileManager: fileManager,
+            profilesRootURL: profilesRoot,
+            defaultHomeURL: defaultHomeURL,
+            defaultUserDataURL: defaultUserDataURL,
+            appCandidateURLs: []
+        )
+        return (
+            manager,
+            work,
+            personal,
+            [work, personal],
+            defaultHomeURL,
+            defaultUserDataURL
+        )
+    }
+
+    private func processSnapshot(
+        for profile: CodexProfile,
+        includesElectronUserDataPath: Bool
+    ) -> CodexProfileManager.ProcessSnapshot {
+        var environment = ["CODEX_HOME=\(profile.homeURL.path)"]
+        if includesElectronUserDataPath {
+            environment.append("CODEX_ELECTRON_USER_DATA_PATH=\(profile.userDataURL.path)")
+        }
+        return CodexProfileManager.ProcessSnapshot(
+            arguments: [
+                "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT",
+                "--user-data-dir=\(profile.userDataURL.path)",
+            ],
+            environment: environment
+        )
+    }
+
     private func makeSandbox(using fileManager: FileManager) throws -> URL {
         let sandbox = fileManager.temporaryDirectory
             .appendingPathComponent("CodexSwitcherTests-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: sandbox, withIntermediateDirectories: false)
         return sandbox
+    }
+
+    private func acquireTestLock(at url: URL) throws -> Int32 {
+        let descriptor = url.path.withCString { path in
+            Darwin.open(
+                path,
+                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
+                mode_t(0o600)
+            )
+        }
+        guard descriptor >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            let lockError = errno
+            _ = Darwin.close(descriptor)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(lockError))
+        }
+        return descriptor
     }
 
     private func makeAppBundle(
